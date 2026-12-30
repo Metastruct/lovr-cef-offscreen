@@ -248,7 +248,17 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
     gpu_failed_ = true;
     Event(CEFOFF_GPU_FAILED, id_, 0, 0, why);
   }
-  void GpuCheck() { if (!set_) GpuFailed("the browser delivers no GPU pictures here"); }
+  // a while after loading there has to be a picture, unless nobody was to see one
+  void GpuCheckSoon() {
+    if (!gpu_ || set_ || hidden_ || !loaded_) return;
+    CefPostDelayedTask(TID_UI, base::BindOnce(&Page::GpuCheck, this, ++check_), 3000);
+  }
+  void GpuCheck(int check) { if (!set_ && !hidden_ && check == check_) GpuFailed("the browser delivers no GPU pictures here"); }
+  void Hide(bool hidden) {
+    hidden_ = hidden;
+    if (browser) browser->GetHost()->WasHidden(hidden);
+    GpuCheckSoon();
+  }
   void GpuFree(int set, int image) {
     if (set != set_ || image < 0 || image >= CEFOFF_GPU_IMAGES) return;
     image_busy_[image] = false;
@@ -408,7 +418,8 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
   void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> f, int status) override {
     if (!f->IsMain()) return;
     Event(CEFOFF_LOADED, id_, status);
-    if (gpu_ && !set_) CefPostDelayedTask(TID_UI, base::BindOnce(&Page::GpuCheck, this), 3000);
+    loaded_ = true;
+    GpuCheckSoon();
   }
   void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> f, ErrorCode code, const CefString& text, const CefString& url) override {
     if (f->IsMain() && code != ERR_ABORTED) Event(CEFOFF_LOAD_ERROR, id_, code, 0, text.ToString() + " " + url.ToString());
@@ -610,7 +621,8 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
   Gpu* gpu_ = nullptr;
   GpuImage gpu_view_, gpu_popup_, images_[CEFOFF_GPU_IMAGES];
   bool image_busy_[CEFOFF_GPU_IMAGES] = {}, gpu_dirty_ = false, gpu_failed_ = false;
-  int set_ = 0;
+  int set_ = 0, check_ = 0;
+  bool hidden_ = false, loaded_ = false;
   std::atomic<int> channels_{0};
   IMPLEMENT_REFCOUNTING(Page);
 };
@@ -661,7 +673,7 @@ void Handle(wire_msg m, std::string text) {
     case W_LOAD: p->Load(text); break;
     case W_RESIZE: p->Resize(m.a, m.b); break;
     case W_FPS: h->SetWindowlessFrameRate(m.a); break;
-    case W_HIDE: h->WasHidden(m.a != 0); break;
+    case W_HIDE: p->Hide(m.a != 0); break;
     case W_NAV: if (m.a == 0) b->GoBack(); else if (m.a == 1) b->GoForward(); else if (m.a == 2) b->Reload(); else b->StopLoad(); break;
     case W_ZOOM: h->SetZoomLevel(std::log(m.a / 1000.0) / std::log(1.2)); break;
     case W_JS: b->GetMainFrame()->ExecuteJavaScript(text, "", 0); break;

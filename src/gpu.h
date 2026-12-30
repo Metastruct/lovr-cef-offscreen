@@ -37,8 +37,8 @@ class Gpu {
 
   // id: the program's deviceUUID and driverUUID, 64 hex digits. Memory can only be shared within one device and driver.
   bool Start(const std::string& id) {
-    if (device_) return id == id_ || Fail("two different graphics cards");
-    if (instance_) return false; // failed before
+    if (ready_) return id == id_ || Fail("two different graphics cards");
+    if (instance_) return false; // failed before, and error says how
     id_ = id;
     VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
     app.apiVersion = VK_API_VERSION_1_1;
@@ -111,6 +111,7 @@ class Gpu {
     return true;
   }
   void Free(GpuImage* g) { // nothing of ours is in flight between calls; the program's import keeps its memory alive
+    if (stuck_) { *g = {}; return; }
     if (g->image) vkDestroyImage(device_, g->image, nullptr);
     if (g->memory) vkFreeMemory(device_, g->memory, nullptr);
     *g = {};
@@ -217,6 +218,7 @@ class Gpu {
     return static_cast<uint32_t>(__builtin_ctz(bits));
   }
   bool Begin() {
+    if (stuck_) return Fail("the graphics card hangs");
     VkCommandBufferBeginInfo b{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
     b.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     return Ok(vkBeginCommandBuffer(commands_, &b), "vkBeginCommandBuffer");
@@ -224,8 +226,12 @@ class Gpu {
   bool Run() { // and wait: well under a millisecond, and CEF wants its buffer back
     VkSubmitInfo s{VK_STRUCTURE_TYPE_SUBMIT_INFO};
     s.commandBufferCount = 1; s.pCommandBuffers = &commands_;
-    return Ok(vkEndCommandBuffer(commands_), "vkEndCommandBuffer") && Ok(vkQueueSubmit(queue_, 1, &s, fence_), "vkQueueSubmit") &&
-      Ok(vkWaitForFences(device_, 1, &fence_, VK_TRUE, UINT64_MAX), "vkWaitForFences") && Ok(vkResetFences(device_, 1, &fence_), "vkResetFences");
+    if (!Ok(vkEndCommandBuffer(commands_), "vkEndCommandBuffer") || !Ok(vkQueueSubmit(queue_, 1, &s, fence_), "vkQueueSubmit")) return false;
+    if (Ok(vkWaitForFences(device_, 1, &fence_, VK_TRUE, 2000000000), "waiting for the graphics card") &&
+        Ok(vkResetFences(device_, 1, &fence_), "vkResetFences")) return true;
+    ready_ = false; // it hangs: nothing may be reused or freed any more
+    stuck_ = true;
+    return false;
   }
   void Barrier(VkImage image, uint32_t level, uint32_t levels, VkImageLayout from, VkImageLayout to, VkAccessFlags src, VkAccessFlags dst,
                uint32_t old_owner = VK_QUEUE_FAMILY_IGNORED, uint32_t new_owner = VK_QUEUE_FAMILY_IGNORED) {
@@ -245,7 +251,7 @@ class Gpu {
   }
 
   std::string id_;
-  bool ready_ = false;
+  bool ready_ = false, stuck_ = false;
   VkInstance instance_ = VK_NULL_HANDLE;
   VkPhysicalDevice physical_ = VK_NULL_HANDLE;
   VkDevice device_ = VK_NULL_HANDLE;

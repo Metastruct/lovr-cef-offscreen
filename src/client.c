@@ -29,6 +29,7 @@ typedef struct page {
   cefoff_rect rects[CEFOFF_MAX_RECTS];
   audio_ring *audio;
   cefoff_gpu_frame_info gpu; int gpu_got, gpu_have; /* images arrived of this set; a picture waits */
+  int gpu_lost, gpu_told;      /* an image did not arrive (out of file descriptors?): no pictures any more */
 } page;
 
 struct cefoff {
@@ -178,7 +179,7 @@ static void on_gpu(cefoff *c, const wire_msg *m, const uint8_t *data) {
     return;
   }
   int fd = take_fd(c);
-  if (p && fd >= 0 && m->len == sizeof p->gpu.bytes && m->b >= 0 && m->b < CEFOFF_GPU_IMAGES) {
+  if (p && fd >= 0 && !p->gpu_lost && m->len == sizeof p->gpu.bytes && m->b >= 0 && m->b < CEFOFF_GPU_IMAGES) {
     if (m->b == 0) {
       if (p->gpu.new_set) close_images(p); /* the last set was never taken */
       p->gpu = (cefoff_gpu_frame_info){.set = m->a, .width = m->c, .height = m->d, .mipmaps = m->e, .new_set = 1};
@@ -188,6 +189,7 @@ static void on_gpu(cefoff *c, const wire_msg *m, const uint8_t *data) {
     if (p->gpu.set == m->a && p->gpu_got == m->b) { p->gpu.fds[p->gpu_got++] = fd; return; }
   }
   if (fd >= 0) close(fd);
+  if (p && !p->gpu_lost) { p->gpu_lost = 1; if (p->gpu.new_set) close_images(p); p->gpu.new_set = p->gpu_got = p->gpu_have = 0; }
 }
 
 /* read what is there; 0 when nothing (more) came */
@@ -253,6 +255,11 @@ int cefoff_poll(cefoff *c, cefoff_event *e) {
       }
     }
     if (budget-- <= 0 || !receive(c)) break;
+  }
+  if (!c->gone) for (page *p = c->pages; p; p = p->next) if (p->gpu_lost && !p->gpu_told) {
+    p->gpu_told = 1;
+    *e = (cefoff_event){CEFOFF_GPU_FAILED, p->id, 0, 0, "an image did not arrive (too many open files?)"};
+    return 1;
   }
   if (c->gone && !c->told) {
     c->told = 1;
