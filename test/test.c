@@ -139,7 +139,7 @@ int main(int argc, char **argv) {
   CHECK(start("/nonexistent") && strstr(cefoff_error(), "not found"), "no CEF: refused (%s)", cefoff_error());
   double t0 = now();
   if (start(dir)) { printf("FAIL  start: %s\n", cefoff_error()); return 1; }
-  uint32_t p = open_page(PAGE, 640, 360, 60, CEFOFF_PAGE_RGBA | CEFOFF_PAGE_AUDIO);
+  uint32_t p = open_page(PAGE, 640, 360, 60, CEFOFF_PAGE_RGBA | CEFOFF_PAGE_AUDIO | CEFOFF_PAGE_CONSOLE);
   WAIT(p, ready && loaded && is(600, 300, 0x20, 0x40, 0x80), 20);
   if (gone[0]) { printf("FAIL  the browser ended: %s\n", gone); return 1; }
   CHECK(W == 640 && H == 360 && is(600, 300, 0x20, 0x40, 0x80) && is(30, 30, 255, 0, 0) && is(310, 30, 0, 255, 0), "pixels, %.2f s after the start", now() - t0);

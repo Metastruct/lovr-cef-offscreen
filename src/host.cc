@@ -59,7 +59,7 @@ void Send(wire_msg m, const std::string& data = "", int fd = -1) {
   // a page that floods us while the program is busy loses its messages, not our memory
   if (g_out_bytes > (16u << 20) && (m.type == CEFOFF_MESSAGE || m.type == CEFOFF_CONSOLE || m.type == CEFOFF_TITLE)) return;
   m.len = static_cast<uint32_t>(data.size());
-  g_out_bytes += data.size();
+  g_out_bytes += data.size() + sizeof(Out);
   g_out.push_back({m, data, fd});
   g_out_wake.notify_one();
 }
@@ -101,7 +101,7 @@ void Writer() {
       if (g_out.empty()) return;
       o = std::move(g_out.front());
       g_out.pop_front();
-      g_out_bytes -= o.data.size();
+      g_out_bytes -= o.data.size() + sizeof(Out);
     }
     ok = ok && WriteAll(reinterpret_cast<char*>(&o.m), sizeof o.m, o.fd) && WriteAll(o.data.data(), o.data.size(), -1);
     if (o.fd >= 0) close(o.fd);
@@ -346,6 +346,7 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
     if (f->IsMain()) Event(CEFOFF_URL, id_, 0, 0, url);
   }
   bool OnConsoleMessage(CefRefPtr<CefBrowser>, cef_log_severity_t level, const CefString& text, const CefString&, int) override {
+    if (!(flags_ & CEFOFF_PAGE_CONSOLE)) return true;
     int n = level <= LOGSEVERITY_DEBUG ? 1 : level == LOGSEVERITY_INFO ? 2 : level == LOGSEVERITY_WARNING ? 3 : 4;
     Event(CEFOFF_CONSOLE, id_, n, 0, text);
     return true;
@@ -388,6 +389,8 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
   bool OnBeforeBrowse(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, CefRefPtr<CefRequest> r, bool, bool) override {
     return !Allowed(r->GetURL());
   }
+  bool OnSelectClientCertificate(CefRefPtr<CefBrowser>, bool, const CefString&, int, const X509CertificateList&,
+                                 CefRefPtr<CefSelectClientCertificateCallback> cb) override { cb->Select(nullptr); return true; }
   bool OnOpenURLFromTab(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame>, const CefString& url, cef_window_open_disposition_t, bool gesture) override {
     if (gesture) CefPostTask(TID_UI, base::BindOnce(&Page::Load, this, url.ToString()));
     return true;
@@ -666,6 +669,9 @@ fs::path TemporaryProfile() {
   root /= "cef-offscreen";
   std::error_code ec;
   fs::create_directories(root, ec);
+  // one at a time, or another start could take the lock file we just made for a left over one
+  int all = open((root / "start").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+  if (all < 0 || flock(all, LOCK_EX)) return {};
   for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
     if (it->path().extension() != ".lock") continue;
     int fd = Lock(it->path());
@@ -673,11 +679,12 @@ fs::path TemporaryProfile() {
     std::error_code ignore;
     fs::path dir = it->path();
     fs::remove_all(dir.replace_extension(), ignore);
-    fs::remove(it->path(), ignore);
+    if (!ignore) fs::remove(it->path(), ignore);
     close(fd);
   }
   fs::path dir = root / ("run-" + std::to_string(getpid()));
   g_lock = Lock(dir.string() + ".lock");
+  close(all);
   if (g_lock < 0 || (fs::create_directory(dir, ec), ec)) return {};
   return dir;
 }

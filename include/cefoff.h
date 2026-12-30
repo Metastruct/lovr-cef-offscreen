@@ -47,6 +47,7 @@ typedef struct cefoff_page_config {
 #define CEFOFF_PAGE_TRANSPARENT 2u /* keep the page's transparency; colours are premultiplied by alpha */
 #define CEFOFF_PAGE_AUDIO 4u       /* sound for cefoff_audio; without it the page is mute */
 #define CEFOFF_PAGE_FILE_URLS 8u   /* allow file:// pages; otherwise only http, https, data, blob and about */
+#define CEFOFF_PAGE_CONSOLE 16u    /* send the page's console lines as CEFOFF_CONSOLE */
 
 typedef enum cefoff_event_type {
   CEFOFF_READY = 1,     /* the browser is up (pages opened earlier simply waited) */
@@ -76,7 +77,7 @@ typedef struct cefoff_rect { int32_t x, y, w, h; } cefoff_rect;
 #define CEFOFF_MAX_RECTS 16
 
 typedef struct cefoff_frame_info {
-  const uint8_t *pixels;/* whole page, top row first, valid until cefoff_frame_done / resize / close */
+  const uint8_t *pixels;/* whole page, top row first, valid until cefoff_frame_done or the next cefoff_poll */
   int32_t width, height, stride;
   int32_t resized;      /* 1: other size than the frame before (or the first): one rectangle covers all */
   int32_t rect_count;
