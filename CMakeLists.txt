@@ -29,7 +29,7 @@ target_compile_options(cef_wrapper PRIVATE -w -fno-exceptions -fno-rtti -fno-str
 add_executable(cefoff-host src/host.cc)
 target_include_directories(cefoff-host PRIVATE include)
 target_compile_options(cefoff-host PRIVATE -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers -fno-rtti -fno-strict-aliasing -fvisibility=hidden)
-target_link_libraries(cefoff-host PRIVATE cef_wrapper "${CEF_ROOT}/Release/libcef.so" pthread)
+target_link_libraries(cefoff-host PRIVATE cef_wrapper "${CEF_ROOT}/Release/libcef.so" "${CEF_ROOT}/Release/libvulkan.so.1" pthread) # CEF brings the Vulkan loader
 target_link_options(cefoff-host PRIVATE -Wl,--gc-sections -Wl,-z,relro,-z,now)
 set_target_properties(cefoff-host PROPERTIES SKIP_BUILD_RPATH ON)
 

@@ -15,7 +15,7 @@
 static cefoff *c;
 static int failed;
 static char title[4096], message[4096], cursor[64], gone[256];
-static int loaded, text_input, closed, ready, errors, loading_error;
+static int gpu_failed, loaded, text_input, closed, ready, errors, loading_error;
 static uint8_t *img; static int W, H, frames, resized; static cefoff_rect last; static int last_rects; static long last_area;
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (double)t.tv_sec + (double)t.tv_nsec / 1e9; }
@@ -34,6 +34,7 @@ static void pump(uint32_t page) {
     case CEFOFF_CLOSED: closed++; break;
     case CEFOFF_LOAD_ERROR: loading_error = e.a; break;
     case CEFOFF_CONSOLE: if (e.a >= 4) { errors++; printf("      page error: %s\n", e.text); } break;
+    case CEFOFF_GPU_FAILED: gpu_failed = 1; break;
     case CEFOFF_HOST_GONE: snprintf(gone, sizeof gone, "%s", e.text); break;
   }
   cefoff_frame_info f;
@@ -193,6 +194,18 @@ int main(int argc, char **argv) {
   loading_error = 0;
   cefoff_load(c, p, "file:///etc/passwd");
   CHECK(WAIT(p, loading_error, 3), "file:// refused");
+
+  { /* a device that is not there: an answer, not silence (real pictures are tested by a program with Vulkan) */
+    cefoff_page_config g = {.size = sizeof g, .width = 64, .height = 64, .flags = CEFOFF_PAGE_GPU, .url = "about:blank"};
+    CHECK(!cefoff_open(c, &g), "GPU page without a device: refused (%s)", cefoff_error());
+    g.gpu = "0000000000000000000000000000000000000000000000000000000000000000";
+    uint32_t q = cefoff_open(c, &g);
+    CHECK(q && WAIT(q, gpu_failed, 5), "GPU page for an unknown device: gpu_failed");
+    int before = closed;
+    cefoff_close(c, q);
+    WAIT(q, closed > before, 5);
+    closed = before;
+  }
 
   uint32_t q = open_page("data:text/html,<body style='background:transparent'>", 100, 100, 30, CEFOFF_PAGE_TRANSPARENT);
   CHECK(WAIT(q, frames > 0, 5) && img[3] == 0, "a second page, transparent");

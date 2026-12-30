@@ -18,6 +18,8 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <sys/un.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -40,6 +42,7 @@
 #include "include/cef_parser.h"
 #include "include/wrapper/cef_closure_task.h"
 #include "include/wrapper/cef_helpers.h"
+#include "gpu.h"
 #include "wire.h"
 
 namespace fs = std::filesystem;
@@ -193,9 +196,12 @@ Rect Cut(Rect r, Rect in) {
   return {x, y, std::min(r.x + r.w, in.x + in.w) - x, std::min(r.y + r.h, in.y + in.h) - y};
 }
 
+Gpu* g_gpu = nullptr; // when the first page asks for it
+
 class Page;
 std::map<uint32_t, CefRefPtr<Page>> g_pages;
 bool g_quitting = false;
+bool g_wayland = false; // else there is no display, and Chromium draws on the processor
 
 class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler, public CefLifeSpanHandler,
              public CefLoadHandler, public CefRequestHandler, public CefAudioHandler, public CefPermissionHandler,
@@ -205,6 +211,11 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
   ~Page() override {
     if (shared_) munmap(shared_, shared_bytes_);
     if (audio_) munmap(audio_, sizeof *audio_);
+    if (gpu_) {
+      for (auto& i : images_) gpu_->Free(&i);
+      gpu_->Free(&gpu_view_);
+      gpu_->Free(&gpu_popup_);
+    }
   }
 
   CefRefPtr<CefBrowser> browser;
@@ -224,6 +235,24 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
     if (w == w_ && h == h_) return;
     w_ = w; h_ = h;
     if (browser) browser->GetHost()->WasResized();
+  }
+  // pictures as Vulkan images; false: why
+  bool UseGpu(const std::string& id) {
+    if (!g_gpu) g_gpu = new Gpu;
+    if (!g_gpu->Start(id)) return false;
+    gpu_ = g_gpu;
+    return true;
+  }
+  void GpuFailed(const std::string& why) {
+    if (gpu_failed_ || closing) return;
+    gpu_failed_ = true;
+    Event(CEFOFF_GPU_FAILED, id_, 0, 0, why);
+  }
+  void GpuCheck() { if (!set_) GpuFailed("the browser delivers no GPU pictures here"); }
+  void GpuFree(int set, int image) {
+    if (set != set_ || image < 0 || image >= CEFOFF_GPU_IMAGES) return;
+    image_busy_[image] = false;
+    PublishGpu();
   }
   void Ack(int buffer) {
     if (buffer != buffer_) return;
@@ -304,6 +333,7 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
       Dirty(popup_);
       popup_ = {};
       popup_pixels_.clear();
+      if (gpu_) { gpu_->Free(&gpu_popup_); gpu_dirty_ = true; PublishGpu(); return; }
       Publish();
     }
   }
@@ -311,6 +341,19 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
     Dirty(popup_);
     popup_ = {r.x, r.y, r.width, r.height};
     popup_pixels_.clear();
+    if (gpu_) gpu_->Free(&gpu_popup_);
+  }
+  void OnAcceleratedPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList&, const CefAcceleratedPaintInfo& i) override {
+    if (!gpu_ || gpu_failed_ || closing) return;
+    if (i.format != CEF_COLOR_TYPE_BGRA_8888 && i.format != CEF_COLOR_TYPE_RGBA_8888) { GpuFailed("unexpected pixel format"); return; }
+    GpuSource s{i.planes[0].fd, i.modifier, i.plane_count, {}, {}, i.extra.coded_size.width, i.extra.coded_size.height,
+      i.format == CEF_COLOR_TYPE_BGRA_8888};
+    for (int k = 0; k < std::min(i.plane_count, 4); k++) { s.stride[k] = i.planes[k].stride; s.offset[k] = i.planes[k].offset; }
+    GpuImage& to = type == PET_POPUP ? gpu_popup_ : gpu_view_;
+    if (to.w != s.w || to.h != s.h) gpu_->Free(&to);
+    if (!gpu_->Take(s, &to)) { GpuFailed(gpu_->error); return; }
+    gpu_dirty_ = true;
+    PublishGpu();
   }
   void OnPaint(CefRefPtr<CefBrowser>, PaintElementType type, const RectList& rects, const void* buffer, int w, int h) override {
     const uint32_t* src = static_cast<const uint32_t*>(buffer);
@@ -363,7 +406,9 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
     Event(CEFOFF_LOADING, id_, loading, (back ? 1 : 0) | (forward ? 2 : 0));
   }
   void OnLoadEnd(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> f, int status) override {
-    if (f->IsMain()) Event(CEFOFF_LOADED, id_, status);
+    if (!f->IsMain()) return;
+    Event(CEFOFF_LOADED, id_, status);
+    if (gpu_ && !set_) CefPostDelayedTask(TID_UI, base::BindOnce(&Page::GpuCheck, this), 3000);
   }
   void OnLoadError(CefRefPtr<CefBrowser>, CefRefPtr<CefFrame> f, ErrorCode code, const CefString& text, const CefString& url) override {
     if (f->IsMain() && code != ERR_ABORTED) Event(CEFOFF_LOAD_ERROR, id_, code, 0, text.ToString() + " " + url.ToString());
@@ -497,6 +542,33 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
     }
   }
 
+  void PublishGpu() {
+    if (!gpu_dirty_ || closing || gpu_failed_ || !gpu_view_.image) return;
+    if (!set_ || images_[0].w != gpu_view_.w || images_[0].h != gpu_view_.h) { // a new size gets a new set
+      set_++;
+      for (int i = 0; i < CEFOFF_GPU_IMAGES; i++) {
+        gpu_->Free(&images_[i]);
+        image_busy_[i] = false;
+        int fd = gpu_->Make(&images_[i], gpu_view_.w, gpu_view_.h, true) ? gpu_->Export(images_[i]) : -1;
+        if (fd < 0) { GpuFailed(gpu_->error); return; }
+        wire_msg m{};
+        m.type = W_GPU_IMAGE; m.page = id_; m.a = set_; m.b = i; m.c = images_[i].w; m.d = images_[i].h;
+        m.e = static_cast<int32_t>(images_[i].mips);
+        uint64_t bytes = images_[i].bytes;
+        Send(m, std::string(reinterpret_cast<const char*>(&bytes), sizeof bytes), fd);
+      }
+    }
+    int k = 0;
+    while (k < CEFOFF_GPU_IMAGES && image_busy_[k]) k++;
+    if (k == CEFOFF_GPU_IMAGES) return; // the program is behind: when it gives one back
+    if (!gpu_->Compose(gpu_view_, gpu_popup_.image ? &gpu_popup_ : nullptr, popup_.x, popup_.y, images_[k])) { GpuFailed(gpu_->error); return; }
+    gpu_dirty_ = false;
+    image_busy_[k] = true;
+    wire_msg m{};
+    m.type = W_GPU_FRAME; m.page = id_; m.a = set_; m.b = k;
+    Send(m);
+  }
+
   void Publish() {
     if (dirty_.empty() || closing || !view_w_) return;
     int fd = -1;
@@ -535,6 +607,10 @@ class Page : public CefClient, public CefRenderHandler, public CefDisplayHandler
   int shared_w_ = 0, shared_h_ = 0, buffer_ = 0;
   bool busy_ = false;
   audio_ring* audio_ = nullptr;
+  Gpu* gpu_ = nullptr;
+  GpuImage gpu_view_, gpu_popup_, images_[CEFOFF_GPU_IMAGES];
+  bool image_busy_[CEFOFF_GPU_IMAGES] = {}, gpu_dirty_ = false, gpu_failed_ = false;
+  int set_ = 0;
   std::atomic<int> channels_{0};
   IMPLEMENT_REFCOUNTING(Page);
 };
@@ -558,6 +634,12 @@ void Handle(wire_msg m, std::string text) {
     if (flags & CEFOFF_PAGE_AUDIO) p->MakeAudio();
     CefWindowInfo wi;
     wi.SetAsWindowless(0);
+    if (flags & CEFOFF_PAGE_GPU) {
+      bool ok = text.size() >= 64 && g_wayland && p->UseGpu(text.substr(0, 64));
+      text.erase(0, 64);
+      if (ok) wi.shared_texture_enabled = true;
+      else p->GpuFailed(!g_wayland ? "no Wayland session" : g_gpu ? g_gpu->error : "bad request");
+    }
     CefBrowserSettings bs;
     bs.windowless_frame_rate = m.c;
     bs.background_color = flags & CEFOFF_PAGE_TRANSPARENT ? 0 : background | 0xff000000u;
@@ -584,6 +666,7 @@ void Handle(wire_msg m, std::string text) {
     case W_ZOOM: h->SetZoomLevel(std::log(m.a / 1000.0) / std::log(1.2)); break;
     case W_JS: b->GetMainFrame()->ExecuteJavaScript(text, "", 0); break;
     case W_ACK: p->Ack(m.a); break;
+    case W_GPU_FREE: p->GpuFree(m.a, m.b); break;
     case W_FOCUS: h->SetFocus(m.a != 0); break;
     case W_MOVE: case W_BUTTON: case W_WHEEL: p->Mouse(m); break;
     case W_KEY: p->Key(m); break;
@@ -624,6 +707,21 @@ class Post : public CefV8Handler {
   IMPLEMENT_REFCOUNTING(Post);
 };
 
+bool HaveWayland() { // Chromium ends if it cannot connect
+  const char *name = getenv("WAYLAND_DISPLAY"), *run = getenv("XDG_RUNTIME_DIR");
+  std::string path = name && *name ? name : "";
+  if (path.empty() || (path[0] != '/' && !run)) return false;
+  if (path[0] != '/') path = std::string(run) + "/" + path;
+  sockaddr_un a{};
+  if (path.size() >= sizeof a.sun_path) return false;
+  a.sun_family = AF_UNIX;
+  memcpy(a.sun_path, path.c_str(), path.size() + 1);
+  int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+  bool ok = fd >= 0 && !connect(fd, reinterpret_cast<sockaddr*>(&a), sizeof a);
+  if (fd >= 0) close(fd);
+  return ok;
+}
+
 class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProcessHandler {
  public:
   CefRefPtr<CefBrowserProcessHandler> GetBrowserProcessHandler() override { return this; }
@@ -636,11 +734,10 @@ class App : public CefApp, public CefBrowserProcessHandler, public CefRenderProc
     cl->AppendSwitch("no-first-run");
     if (!cl->HasSwitch("autoplay-policy")) cl->AppendSwitchWithValue("autoplay-policy", "no-user-gesture-required");
     if (!cl->HasSwitch("ozone-platform")) {
-      const char* x = getenv("DISPLAY");
-      bool display = x && *x;
-      cl->AppendSwitchWithValue("ozone-platform", display ? "x11" : "headless");
-      if (!display) cl->AppendSwitch("disable-gpu"); // it would try, fail three times and say so at length
-    }
+      g_wayland = HaveWayland();
+      cl->AppendSwitchWithValue("ozone-platform", g_wayland ? "wayland" : "headless");
+      if (!g_wayland) cl->AppendSwitch("disable-gpu"); // it would try, fail three times and say so at length
+    } else g_wayland = cl->GetSwitchValue("ozone-platform") == "wayland";
   }
   void OnContextInitialized() override {
     std::thread(Reader).detach();

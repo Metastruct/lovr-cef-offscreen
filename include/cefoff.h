@@ -18,7 +18,7 @@ extern "C" {
 #define CEFOFF_API __attribute__((visibility("default")))
 #endif
 
-#define CEFOFF_VERSION 1 /* raised when this header changes incompatibly */
+#define CEFOFF_VERSION 2 /* raised when this header changes incompatibly */
 
 typedef struct cefoff cefoff;
 
@@ -42,12 +42,15 @@ typedef struct cefoff_page_config {
   int32_t fps;              /* at most, 1..60; default 30 */
   uint32_t background;      /* 0xAARRGGBB while the page has none; default opaque white */
   const char *url;
+  const char *gpu;          /* with CEFOFF_PAGE_GPU: the Vulkan device's deviceUUID and driverUUID as 64 hex digits */
 } cefoff_page_config;
 #define CEFOFF_PAGE_RGBA 1u        /* pixels as R,G,B,A bytes instead of B,G,R,A (converted in the helper process) */
 #define CEFOFF_PAGE_TRANSPARENT 2u /* keep the page's transparency; colours are premultiplied by alpha */
 #define CEFOFF_PAGE_AUDIO 4u       /* sound for cefoff_audio; without it the page is mute */
 #define CEFOFF_PAGE_FILE_URLS 8u   /* allow file:// pages; otherwise only http, https, data, blob and about */
 #define CEFOFF_PAGE_CONSOLE 16u    /* send the page's console lines as CEFOFF_CONSOLE */
+#define CEFOFF_PAGE_GPU 32u        /* pictures as Vulkan images (cefoff_gpu_frame), not in memory. Needs a Wayland session.
+                                    * CEFOFF_GPU_FAILED comes if it cannot be: close the page and open it without this */
 
 typedef enum cefoff_event_type {
   CEFOFF_READY = 1,     /* the browser is up (pages opened earlier simply waited) */
@@ -63,6 +66,7 @@ typedef enum cefoff_event_type {
   CEFOFF_MESSAGE,       /* text: what the main page passed to window.cefoff.post(string) */
   CEFOFF_CONSOLE,       /* a: 1 debug 2 info 3 warning 4 error, text */
   CEFOFF_FULLSCREEN,    /* a: the page wants (1) or leaves (0) full screen */
+  CEFOFF_GPU_FAILED,    /* text: why there are no (more) pictures from a CEFOFF_PAGE_GPU page */
   CEFOFF_PAGE_CRASHED   /* the page's process died, text: why; cefoff_reload tries again */
 } cefoff_event_type;
 
@@ -113,6 +117,24 @@ CEFOFF_API void cefoff_js(cefoff *c, uint32_t page, const char *code); /* runs i
 /* 1: *f is a frame you have not seen. Until cefoff_frame_done the browser does not touch it (changes are collected). */
 CEFOFF_API int cefoff_frame(cefoff *c, uint32_t page, cefoff_frame_info *f);
 CEFOFF_API void cefoff_frame_done(cefoff *c, uint32_t page);
+
+/* Pages with CEFOFF_PAGE_GPU: 1 and *f when there is a new picture. It lies in one of CEFOFF_GPU_IMAGES images; a page that
+ * changes size gets a new set of them. Import each fd once (VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT, a dedicated allocation of
+ * `bytes`) for an image made exactly so: 2D, VK_FORMAT_B8G8R8A8_SRGB, width x height, `mipmaps` levels, 1 layer, 1 sample,
+ * optimal tiling, usage TRANSFER_SRC | TRANSFER_DST | SAMPLED, exclusive, no flags. Before reading a new picture: a barrier from
+ * VK_QUEUE_FAMILY_EXTERNAL and VK_IMAGE_LAYOUT_GENERAL to your queue family and layout. The picture is complete, no semaphore needed.
+ * When your GPU has finished the last frame that reads it, give it back with cefoff_gpu_free; until then it stays as it is. */
+#define CEFOFF_GPU_IMAGES 4
+typedef struct cefoff_gpu_frame_info {
+  int32_t set, image;       /* the picture is in this image of this set */
+  int32_t width, height, mipmaps;
+  int32_t new_set;          /* 1: the set is new, and fds are yours to import or close. Forget the older set */
+  int32_t fds[CEFOFF_GPU_IMAGES];
+  uint64_t bytes;
+} cefoff_gpu_frame_info;
+CEFOFF_API int cefoff_gpu_frame(cefoff *c, uint32_t page, cefoff_gpu_frame_info *f);
+CEFOFF_API void cefoff_gpu_free(cefoff *c, uint32_t page, int set, int image);
+
 /* Interleaved stereo float samples, 48000 Hz; returns the frames written. A backlog over 0.25 s is dropped to 0.1 s. */
 CEFOFF_API int cefoff_audio(cefoff *c, uint32_t page, float *samples, int max_frames);
 

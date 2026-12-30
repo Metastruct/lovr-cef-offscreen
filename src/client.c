@@ -28,6 +28,7 @@ typedef struct page {
   int have, held, resized, nrects;
   cefoff_rect rects[CEFOFF_MAX_RECTS];
   audio_ring *audio;
+  cefoff_gpu_frame_info gpu; int gpu_got, gpu_have; /* images arrived of this set; a picture waits */
 } page;
 
 struct cefoff {
@@ -108,6 +109,10 @@ static page *find(cefoff *c, uint32_t id) {
   if (c) for (page *p = c->pages; p; p = p->next) if (p->id == id) return p;
   return NULL;
 }
+static void close_images(page *p) {
+  for (int i = 0; i < p->gpu_got; i++) if (p->gpu.fds[i] >= 0) close(p->gpu.fds[i]);
+  p->gpu_got = p->gpu_have = 0;
+}
 static void unmap(page *p) {
   if (p->pixels) munmap(p->pixels, p->bytes);
   p->pixels = NULL; p->bytes = 0; p->have = p->held = 0;
@@ -117,6 +122,7 @@ static void drop(cefoff *c, uint32_t id) {
     page *p = *pp;
     *pp = p->next;
     unmap(p);
+    if (p->gpu.new_set) close_images(p);
     if (p->audio) munmap(p->audio, sizeof *p->audio);
     free(p);
     return;
@@ -158,6 +164,28 @@ static void on_frame(cefoff *c, const wire_msg *m, const cefoff_rect *rects, int
         if (r.x >= 0 && r.y >= 0 && r.w > 0 && r.h > 0 && r.w <= p->width - r.x && r.h <= p->height - r.y) p->rects[p->nrects++] = r;
       }
     }
+  }
+  if (fd >= 0) close(fd);
+}
+
+static void on_gpu(cefoff *c, const wire_msg *m, const uint8_t *data) {
+  page *p = find(c, m->page);
+  if (m->type == W_GPU_FRAME) {
+    if (!p || p->gpu.set != m->a || p->gpu_got != CEFOFF_GPU_IMAGES || m->b < 0 || m->b >= CEFOFF_GPU_IMAGES) return;
+    if (p->gpu_have) cefoff_gpu_free(c, p->id, p->gpu.set, p->gpu.image); /* nobody took it: the newer one counts */
+    p->gpu.image = m->b;
+    p->gpu_have = 1;
+    return;
+  }
+  int fd = take_fd(c);
+  if (p && fd >= 0 && m->len == sizeof p->gpu.bytes && m->b >= 0 && m->b < CEFOFF_GPU_IMAGES) {
+    if (m->b == 0) {
+      if (p->gpu.new_set) close_images(p); /* the last set was never taken */
+      p->gpu = (cefoff_gpu_frame_info){.set = m->a, .width = m->c, .height = m->d, .mipmaps = m->e, .new_set = 1};
+      memcpy(&p->gpu.bytes, data, sizeof p->gpu.bytes);
+      p->gpu_got = p->gpu_have = 0;
+    }
+    if (p->gpu.set == m->a && p->gpu_got == m->b) { p->gpu.fds[p->gpu_got++] = fd; return; }
   }
   if (fd >= 0) close(fd);
 }
@@ -207,6 +235,7 @@ int cefoff_poll(cefoff *c, cefoff_event *e) {
           on_frame(c, &m, r, n);
           continue;
         }
+        if (m.type == W_GPU_IMAGE || m.type == W_GPU_FRAME) { on_gpu(c, &m, data); continue; }
         if (m.type == W_AUDIO) {
           page *p = find(c, m.page);
           int fd = take_fd(c);
@@ -250,6 +279,17 @@ void cefoff_frame_done(cefoff *c, uint32_t id) {
   post(c, (wire_msg){.type = W_ACK, .page = id, .a = p->buffer}, NULL);
 }
 
+int cefoff_gpu_frame(cefoff *c, uint32_t id, cefoff_gpu_frame_info *f) {
+  page *p = find(c, id);
+  if (!p || !f || !p->gpu_have) return 0;
+  *f = p->gpu;
+  p->gpu_have = p->gpu.new_set = 0;
+  return 1;
+}
+void cefoff_gpu_free(cefoff *c, uint32_t id, int set, int image) {
+  if (find(c, id)) post(c, (wire_msg){.type = W_GPU_FREE, .page = id, .a = set, .b = image}, NULL);
+}
+
 int cefoff_audio(cefoff *c, uint32_t id, float *out, int max) {
   page *p = find(c, id);
   if (!p || !p->audio || max <= 0) return 0;
@@ -273,12 +313,20 @@ uint32_t cefoff_open(cefoff *c, const cefoff_page_config *g) {
   if (!c || !g || g->size < sizeof *g) { fail("bad page configuration"); return 0; }
   if (c->gone) { fail("the browser is gone: %s", c->why); return 0; }
   if (g->width < 1 || g->height < 1 || g->width > 8192 || g->height > 8192) { fail("bad page size"); return 0; }
+  const char *url = g->url && *g->url ? g->url : "about:blank";
+  char *with_gpu = NULL;
+  if (g->flags & CEFOFF_PAGE_GPU) {
+    if (!g->gpu || strlen(g->gpu) != 64) { fail("CEFOFF_PAGE_GPU needs the device's identifiers in gpu"); return 0; }
+    if (asprintf(&with_gpu, "%s%s", g->gpu, url) < 0) { fail("out of memory"); return 0; }
+    url = with_gpu;
+  }
   page *p = calloc(1, sizeof *p);
-  if (!p) { fail("out of memory"); return 0; }
+  if (!p) { free(with_gpu); fail("out of memory"); return 0; }
   p->id = ++c->next_id;
   p->next = c->pages; c->pages = p;
   post(c, (wire_msg){.type = W_OPEN, .page = p->id, .a = g->width, .b = g->height, .c = g->fps ? clamp(g->fps, 1, 60) : 30,
-    .d = (int32_t)g->flags, .e = (int32_t)(g->background ? g->background : 0xffffffffu)}, g->url && *g->url ? g->url : "about:blank");
+    .d = (int32_t)g->flags, .e = (int32_t)(g->background ? g->background : 0xffffffffu)}, url);
+  free(with_gpu);
   return p->id;
 }
 #define SEND(id, text, ...) do { if (find(c, id)) post(c, (wire_msg){.page = id, __VA_ARGS__}, text); } while (0)

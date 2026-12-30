@@ -6,13 +6,15 @@ picture (with the rectangles that changed) and sound from shared memory, and sen
 
 - A browser crash is an event, not the end of your program. If your program dies, the browser ends too.
 - No call waits for the browser, except `cefoff_stop`. No engine's types: use it from C, C++, LuaJIT (`bindings/cefoff.lua`) or any FFI.
-- Works on a desktop (X11 or Xwayland, drawn by the graphics card) and with no display at all (drawn by the processor).
+- Works in a Wayland session (Chromium draws on the graphics card) and with no display at all (drawn by the processor). Not on plain X11:
+  that counts as no display.
+- With Vulkan, pictures can stay on the graphics card: `CEFOFF_PAGE_GPU`, `cefoff_gpu_frame`.
 
 `include/cefoff.h` is the documentation of the API; `test/test.c` uses all of it.
 
 ## Build
 
-Needs cmake 3.21, ninja, a C++20 compiler, and curl for the CEF download (332 MB, 1.5 GB unpacked).
+Needs cmake 3.21, ninja, a C++20 compiler, Vulkan's headers (`libvulkan-dev`), and curl for the CEF download (332 MB, 1.5 GB unpacked).
 
 ```sh
 tools/get_cef.sh
@@ -48,8 +50,11 @@ if (cefoff_frame(c, id, &f)) { /* upload f.rects of f.pixels */ cefoff_frame_don
 - Refused for every page: camera, microphone, other permissions, downloads, file dialogs, alert boxes, new windows (a
   clicked link that wants one opens in place), addresses that are not http, https, data, blob or about.
 - CEF's own builds have no H.264 or AAC.
-- Pixels are copied, not shared as GPU textures: 1280x720 changing completely 60 times a second costs the program about
-  0.02 ms a poll plus its own upload.
+- `cefoff_frame` copies pixels through memory: 1280x720 changing completely 60 times a second costs the program about 0.02 ms a poll plus
+  its own upload. `cefoff_gpu_frame` copies nothing in the program: the helper copies CEF's buffer into Vulkan images that both
+  share, makes the mipmaps, and says when it is done. Tested with NVIDIA 620.70 only. Both must use the same device and driver; when it
+  cannot be, `CEFOFF_GPU_FAILED` comes, and the page has to be opened again without the flag. An example in C is mesta's engine
+  (`importTexture` in LÖVR's `gpu_vk.c`).
 - Built against CEF's API version 15600, so later CEF builds should work without a rebuild of the host; tested only with 156.0.14.
 
 ## Licences
