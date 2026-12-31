@@ -1,8 +1,10 @@
-# cef-offscreen
+# lovr-cef-offscreen
 
 Web pages as pixels, for games and tools on Linux: a small C library (`libcefoff.so`, no dependencies) and a helper process
 (`cefoff-host`) that runs Chromium through [CEF](https://github.com/chromiumembedded/cef). The program gets each page's
 picture (with the rectangles that changed) and sound from shared memory, and sends mouse, keys, text and JavaScript.
+
+Made for [mesta](https://github.com/Metastruct/mesta-src) on LÖVR, but it needs neither. The library, its files and folders are called `cefoff` and `cef-offscreen`.
 
 - A browser crash is an event, not the end of your program. If your program dies, the browser ends too.
 - No call waits for the browser, except `cefoff_stop`. No engine's types: use it from C, C++, LuaJIT (`bindings/cefoff.lua`) or any FFI.
